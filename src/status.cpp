@@ -127,11 +127,19 @@ void initStatus() {
     // WiFiClient's apparently just a glorified TCP wrapper
     // (source: some random ai)
 
+    int count = 0;
     while (!mqttClient.connect("")) {
         Serial.print("MQTT connecting...\n");
         delay(1000);
+        count += 1;
+        if (count >= 5) {
+            Serial.print("Can't connect to MQTT after 5 tries. Giving up...\n");
+            break;
+        }
     }
-    Serial.print("MQTT connected!\n");
+    if (mqttClient.connected()) {
+        Serial.print("MQTT connected!\n");
+    }
 }
 
 void loopStatus() {

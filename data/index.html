@@ -943,9 +943,13 @@ end</textarea>
       let fileToDelete = "";
 
       window.onload = () => {
-        listFiles();
-        connectLuaWS();
-        connectStatusWS();
+        try {
+          listFiles();
+          connectLuaWS();
+          connectStatusWS();
+        } catch (err) {
+          console.log(err);
+        }
       };
 
       function connectStatusWS() {
@@ -1183,6 +1187,32 @@ end</textarea>
         if (el) el.remove();
       }
 
+      function buildSystemPrompt() {
+        return [
+          "You are an AI assistant in a Raspberry Pi Pico Lua web IDE.",
+          "The user writes Lua code that runs on a Pico. The current code in the editor is:",
+          "",
+          "```lua",
+          editor.value,
+          "```",
+          "",
+          "Available API: print(...), digitalWrite(pin, state), analogWrite(pin, val), digitalRead(pin), analogRead(pin), pinMode(pin, mode), delay(ms).",
+          "Constants: HIGH=1, LOW=0, LED_BUILTIN=25, INPUT=0, OUTPUT=1, INPUT_PULLUP=2, INPUT_PULLDOWN=3.",
+          "",
+          "When you want to modify the running code, output the COMPLETE new file contents inside a fenced code block tagged with `lua`. The IDE detects that block and replaces the editor code with it automatically. Do not output partial diffs or snippets — the entire file is replaced.",
+          "If you are only answering a question or giving advice, do NOT include any `lua` code block.",
+        ].join("\n");
+      }
+
+      function applyLuaPatch(reply) {
+        const match = String(reply).match(/```lua\s*\n([\s\S]*?)```/);
+        if (!match) return false;
+        editor.value = match[1].replace(/^\n+|\n+$/g, "");
+        updateLineNumbers();
+        saveCode();
+        return true;
+      }
+
       function sendChat() {
         const text = chatInput.value.trim();
         if (!text) return;
@@ -1197,7 +1227,10 @@ end</textarea>
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             model: AI_MODEL,
-            messages: chatHistory,
+            messages: [
+              { role: "system", content: buildSystemPrompt() },
+              ...chatHistory,
+            ],
             stream: false,
           }),
         })
@@ -1207,6 +1240,9 @@ end</textarea>
             const reply = data.choices?.[0]?.message?.content || "(no response)";
             chatHistory.push({ role: "assistant", content: reply });
             addChatBubble("assistant", reply);
+            if (applyLuaPatch(reply)) {
+              addChatBubble("assistant", "Code applied to the editor.");
+            }
           })
           .catch((err) => {
             removeTyping();
