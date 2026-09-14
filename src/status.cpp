@@ -86,15 +86,9 @@ struct PinState {
     }
 };
 
-static PinState prevPinState{};
-static PinState currPinState{};
-
 static WebSocketsServer pinWebSocket(82);
 static WiFiClient net;
 static MQTTClient mqttClient;
-
-static void sendUpdate(PinState pinState) {
-}
 
 static void pinWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
     switch(type) {
@@ -109,11 +103,6 @@ static void pinWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, siz
                 Serial.printf("[%u] Connected from %d.%d.%d.%d url: %s\n", num, ip[0], ip[1], ip[2], ip[3], payload);
                 break;
             }
-        case WStype_TEXT:
-            {
-                Serial.printf("[%u] get Text: %s\n", num, payload);
-                break;
-            }
     }
 }
 
@@ -122,10 +111,6 @@ void initStatus() {
     pinWebSocket.onEvent(pinWebSocketEvent);
 
     mqttClient.begin("192.168.42.1", 1883, net);
-
-    // No need to check for WiFi Status
-    // WiFiClient's apparently just a glorified TCP wrapper
-    // (source: some random ai)
 
     int count = 0;
     while (!mqttClient.connect("")) {
@@ -166,15 +151,6 @@ void loopStatus() {
 
         doc["running"] = luaIsRunning();
         doc["free_heap"] = rp2040.getFreeHeap();
-
-        for (int i = 0; i < 6; i++) {
-            String key = "D";
-            doc[key + i] = pinState.d[i].json();
-        }
-        for (int i = 0; i < 4; i++) {
-            String key = "A";
-            doc[key + i] = pinState.a[i].json();
-        }
 
         String output;
         serializeJson(doc, output);

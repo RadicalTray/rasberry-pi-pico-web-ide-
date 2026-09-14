@@ -47,7 +47,48 @@ static SensirionI2CRxFrame rxFrame(rxBuffer, 256);
 
 static void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {}
 
-static void sendError(String errmsg) {
+static int getPinMode(uint8_t pin) {
+    if (pin >= NUM_DIGITAL_PINS) return -1;
+
+    auto io = pads_bank0_hw->io[pin];
+    bool output = gpio_is_dir_out(pin);
+    bool pullup = io & (1 << PADS_BANK0_GPIO0_PUE_LSB) ? true : false;
+    bool pulldown = io & (1 << PADS_BANK0_GPIO0_PDE_LSB) ? true : false;
+
+    if (output) {
+        // fun fact: it's also pulldown
+        return OUTPUT;
+    } else if (pullup == false && pulldown == false) {
+        return INPUT;
+    } else if (pullup == true && pulldown == false) {
+        return INPUT_PULLUP;
+    } else if (pullup == false && pulldown == true) {
+        return INPUT_PULLDOWN;
+    } else {
+        // pullup + pulldown is "bus_keep" mode or something
+        return -1;
+    }
+}
+
+static void sendStatus(JsonDocument pins) {
+    Serial.print("Lua status: ");
+    printValue(0, pins.as<JsonVariant>());
+    Serial.print("\n");
+
+    JsonDocument doc;
+    doc["type"] = "status";
+    if (pins.is<JsonArray>()) {
+        doc["data"] = pins;
+    } else {
+        doc["data"].to<JsonArray>();
+    }
+
+    String output;
+    serializeJson(doc, output);
+    luaWebSocket.broadcastTXT(output);
+}
+
+static void sendError(const String &errmsg) {
     Serial.printf("Lua error: %s\n", errmsg.c_str());
 
     JsonDocument doc;
@@ -56,11 +97,10 @@ static void sendError(String errmsg) {
 
     String output;
     serializeJson(doc, output);
-
     luaWebSocket.broadcastTXT(output);
 }
 
-static void sendData(String data) {
+static void sendData(const String &data) {
     Serial.printf("Lua data: %s\n", data.c_str());
 
     JsonDocument doc;
@@ -69,7 +109,6 @@ static void sendData(String data) {
 
     String output;
     serializeJson(doc, output);
-
     luaWebSocket.broadcastTXT(output);
 }
 
@@ -203,7 +242,7 @@ static void pushJsonObject(lua_State *L, const JsonObject &obj) {
 }
 
 static void checkGPIO(lua_State *L, int pin) {
-    if (pin < 20 || 29 > pin) {
+    if (pin < 20 || 29 < pin) {
         lua_pushstring(L, "Only GPIO 20 - 29 can be accessed!");
         lua_error(L); // never returns
     }
@@ -276,6 +315,13 @@ static int lua_delay(lua_State *L) {
     int ms = luaL_checkinteger(L, 1);
     delay(ms);
     return 0;
+}
+
+static int lua_getPinMode(lua_State *L) {
+    int pin = luaL_checkinteger(L, 1);
+    checkGPIO(L, pin);
+    lua_pushinteger(L, getPinMode(pin));
+    return 1;
 }
 
 static int lua_agentic_send(lua_State *L) {
@@ -466,12 +512,11 @@ static int lua_sen66_read(lua_State *L) {
     return 1;
 }
 
-// FIXME send update to the web ui
 static int lua_status_update(lua_State *L) {
-    const char *name = luaL_checkstring(L, 1);
-    int value = luaL_checkinteger(L, 2);
-    lua_pushstring(L, "unimplemented");
-    lua_error(L);
+    luaL_checktype(L, 1, LUA_TTABLE);
+    JsonDocument pins;
+    luaTableToJson(pins, L, 1);
+    sendStatus(pins);
     return 0;
 }
 
@@ -485,6 +530,8 @@ static void initLuaLib(lua_State *L) {
     lua_register(L, "analogRead", lua_analogRead);
     lua_register(L, "pinMode", lua_pinMode);
     lua_register(L, "delay", lua_delay);
+
+    lua_register(L, "getPinMode", lua_getPinMode);
 
     // TODO: run this with lua, probably needs to move lua out of the main thread 1st
     // must also check for Wire (I2C0) and not Wire1 (I2C1) pins
@@ -505,24 +552,14 @@ static void initLuaLib(lua_State *L) {
     lua_pushinteger(L, INPUT_PULLUP); lua_setglobal(L, "INPUT_PULLUP");
     lua_pushinteger(L, INPUT_PULLDOWN); lua_setglobal(L, "INPUT_PULLDOWN");
 
-    lua_pushinteger(L, 20); lua_setglobal(L, "D0");
-    lua_pushinteger(L, 21); lua_setglobal(L, "D1");
-    lua_pushinteger(L, 22); lua_setglobal(L, "D2");
-    lua_pushinteger(L, 23); lua_setglobal(L, "D3");
-    lua_pushinteger(L, 24); lua_setglobal(L, "D4");
-    lua_pushinteger(L, 25); lua_setglobal(L, "D5");
-    lua_pushinteger(L, 26); lua_setglobal(L, "A0");
-    lua_pushinteger(L, 27); lua_setglobal(L, "A1");
-    lua_pushinteger(L, 28); lua_setglobal(L, "A2");
-    lua_pushinteger(L, 29); lua_setglobal(L, "A3");
-
     // there's luaL_openlib() or something that does exactly this
     lua_newtable(L);
     lua_pushcfunction(L, lua_agentic_send); lua_setfield(L, -2, "send");
     lua_setglobal(L, "agentic");
 
-    // TODO: how should we impl this?
-    // lua_register(L, "pinName", lua_pinName); // names pin in the web interface
+    lua_newtable(L);
+    lua_pushcfunction(L, lua_status_update); lua_setfield(L, -2, "update");
+    lua_setglobal(L, "status");
 }
 
 void stopLua() {
