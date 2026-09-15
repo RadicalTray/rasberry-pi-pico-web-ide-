@@ -855,7 +855,7 @@ end</textarea>
       const pinStatus = document.getElementById("pinStatus");
 
       const AI_URL = "http://vaam01.3bbddns.com:43954/v1/chat/completions";
-      const AI_MODEL = "/models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4";
+      const AI_MODEL = "Qwen2.5-VL-7B-Instruct-NVFP4";
       let chatHistory = [];
 
       updateLineNumbers();
@@ -1022,8 +1022,9 @@ end</textarea>
           })
           .catch(() => {});
       }
-      function saveCode() {
-        fetch("/upload?path=" + currentPath, {
+      function saveCode(path) {
+        if (path === undefined) path = currentPath;
+        fetch("/upload?path=" + path, {
           method: "POST",
           body: editor.value,
         })
@@ -1149,6 +1150,7 @@ end</textarea>
       function applyLuaPatch(reply) {
         const match = String(reply).match(/```lua\s*\n([\s\S]*?)```/);
         if (!match) return false;
+        saveCode("/backup.lua");
         editor.value = match[1].replace(/^\n+|\n+$/g, "");
         updateLineNumbers();
         saveCode();

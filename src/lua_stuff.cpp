@@ -701,10 +701,3 @@ static void printObject(int tab, const JsonObject &obj) {
         printValue(tab, value);
     }
 }
-
-// example usage of async
-//  local req = agentic.send()
-//
-//  do something...
-//
-//  printTable(req:wait())
