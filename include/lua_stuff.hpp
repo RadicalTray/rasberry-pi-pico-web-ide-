@@ -2,8 +2,7 @@
 
 #include <Arduino.h>
 
-bool luaIsRunning();
+void initLua();
 void runLua(String code);
 void stopLua();
-void initLua();
-void loopLua();
+bool checkLua();

@@ -1,2 +1,0 @@
-void initStatus();
-void loopStatus();

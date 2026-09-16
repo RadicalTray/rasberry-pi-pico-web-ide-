@@ -8,7 +8,8 @@
 
 #include <lua.hpp>
 
-#include "debug.hpp"
+#include "utils.hpp"
+#include "server.hpp"
 #include "http_clients.hpp"
 
 // 7-bit, Arduino supports :thumbsup:
@@ -18,6 +19,8 @@
 #define SEN66_COMMAND_STOP       0x0104
 #define SEN66_COMMAND_DATA_READY 0x0202
 #define SEN66_COMMAND_DATA_READ  0x0300
+
+#define TASK_NOTIFY_LUA 0
 
 static void printTabs(int tab);
 static void printValue(int tab, const JsonVariant &value);
@@ -34,9 +37,20 @@ enum Type {
     OBJECT,
 };
 
-static WiFiClient net;
-static WebSocketsServer luaWebSocket(81);
-static String runningCode;
+enum LuaOp {
+    START_LUA,
+    STOP_LUA,
+    CHECK_LUA,
+};
+
+struct LuaWork {
+    TaskHandle_t from;
+    LuaOp op;
+    void *req;
+};
+
+static TaskHandle_t taskHandle = nullptr;
+static QueueHandle_t luaQueue = nullptr;
 static lua_State *runningLua = nullptr;
 
 static TwoWire *sen66Wire = nullptr;
@@ -45,28 +59,50 @@ static uint8_t rxBuffer[256];
 static SensirionI2CTxFrame txFrame(txBuffer, 256);
 static SensirionI2CRxFrame rxFrame(rxBuffer, 256);
 
-static void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {}
+static void printTabs(int tab) {
+    for (int i = 0; i < tab; i++)
+        Serial.print("\t");
+}
 
-static int getPinMode(uint8_t pin) {
-    if (pin >= NUM_DIGITAL_PINS) return -1;
+static void printValue(int tab, const JsonVariant &value) {
+    if (value.isNull()) {
+        Serial.print("null");
+    } else if (value.is<int>()) { // must be before float
+        Serial.print(value.as<int>());
+    } else if (value.is<float>()) { // must be after int
+        Serial.print(value.as<float>());
+    } else if (value.is<const char*>()) {
+        Serial.printf("\"%s\"", value.as<const char*>());
+    } else if (value.is<bool>()) {
+        Serial.print(value.as<bool>());
+    } else if (value.is<JsonArray>()) {
+        Serial.print("[\n");
+        printArray(tab + 1, value.as<JsonArray>());
+        printTabs(tab);
+        Serial.print("]");
+    } else if (value.is<JsonObject>()) {
+        Serial.print("{\n");
+        printObject(tab + 1, value.as<JsonObject>());
+        printTabs(tab);
+        Serial.print("}");
+    }
+    Serial.print("\n");
+}
 
-    auto io = pads_bank0_hw->io[pin];
-    bool output = gpio_is_dir_out(pin);
-    bool pullup = io & (1 << PADS_BANK0_GPIO0_PUE_LSB) ? true : false;
-    bool pulldown = io & (1 << PADS_BANK0_GPIO0_PDE_LSB) ? true : false;
+static void printArray(int tab, const JsonArray &arr) {
+    for (JsonVariant value : arr) {
+        printTabs(tab);
+        printValue(tab, value);
+    }
+}
 
-    if (output) {
-        // fun fact: it's also pulldown
-        return OUTPUT;
-    } else if (pullup == false && pulldown == false) {
-        return INPUT;
-    } else if (pullup == true && pulldown == false) {
-        return INPUT_PULLUP;
-    } else if (pullup == false && pulldown == true) {
-        return INPUT_PULLDOWN;
-    } else {
-        // pullup + pulldown is "bus_keep" mode or something
-        return -1;
+static void printObject(int tab, const JsonObject &obj) {
+    for (JsonPair kv : obj) {
+        const auto key = kv.key();
+        const auto value = kv.value();
+        printTabs(tab);
+        Serial.printf("%s: ", key);
+        printValue(tab, value);
     }
 }
 
@@ -85,7 +121,7 @@ static void sendStatus(JsonDocument pins) {
 
     String output;
     serializeJson(doc, output);
-    luaWebSocket.broadcastTXT(output);
+    luaWebSocketSend(output);
 }
 
 static void sendError(const String &errmsg) {
@@ -97,7 +133,7 @@ static void sendError(const String &errmsg) {
 
     String output;
     serializeJson(doc, output);
-    luaWebSocket.broadcastTXT(output);
+    luaWebSocketSend(output);
 }
 
 static void sendData(const String &data) {
@@ -109,7 +145,7 @@ static void sendData(const String &data) {
 
     String output;
     serializeJson(doc, output);
-    luaWebSocket.broadcastTXT(output);
+    luaWebSocketSend(output);
 }
 
 // NOTE: assumes number indices in a lua table guarantees the order
@@ -243,7 +279,8 @@ static void pushJsonObject(lua_State *L, const JsonObject &obj) {
 
 static void checkGPIO(lua_State *L, int pin) {
     if (pin < 20 || 29 < pin) {
-        lua_pushstring(L, "Only GPIO 20 - 29 can be accessed!");
+        String err = "Only GPIO 20 - 29 can be accessed! Got " + String(pin);
+        lua_pushstring(L, err.c_str());
         lua_error(L); // never returns
     }
 }
@@ -351,9 +388,9 @@ static int lua_agentic_send(lua_State *L) {
     Serial.printf("Request: %s\n", request.c_str());
 
     const String url = "http://vaam01.3bbddns.com:43954/v1/chat/completions";
-    int handle = httpPost(url, "application/json", request);
+    int handle = postHttp(url, "application/json", request);
     if (handle < 0) {
-        String err = "httpPost() failed with error code " + String(handle);
+        String err = "postHttp() failed with error code " + String(handle);
         lua_pushstring(L, err.c_str());
         lua_error(L); // never returns
         return 0;
@@ -374,9 +411,9 @@ static int lua_agentic_wait(lua_State *L) {
 
     int httpCode;
     String response;
-    int err = httpWait(handle, &httpCode, response);
+    int err = waitHttp(handle, &httpCode, response);
     if (err) {
-        String errmsg = "httpWait() failed with error code " + String(err);
+        String errmsg = "waitHttp() failed with error code " + String(err);
         lua_pushstring(L, errmsg.c_str());
         lua_error(L);
         return 0;
@@ -562,12 +599,15 @@ static void initLuaLib(lua_State *L) {
     lua_setglobal(L, "status");
 }
 
-void stopLua() {
+static bool __checkLua() {
+    return runningLua != nullptr;
+}
+
+static void __stopLua() {
     Serial.print("Stopping lua\n");
     if (runningLua) {
         lua_close(runningLua);
-        httpClear();
-        runningCode = "";
+        clearHttp();
         runningLua = nullptr;
 
         if (sen66Wire) {
@@ -587,10 +627,10 @@ void stopLua() {
     }
 }
 
-void runLua(String code) {
+static void __runLua(String code) {
     int err;
 
-    stopLua();
+    __stopLua();
 
     Serial.print("Initializing lua\n");
     runningLua = luaL_newstate();
@@ -598,7 +638,6 @@ void runLua(String code) {
         sendError("Failed to initialize lua");
         return;
     }
-    runningCode = code;
 
     auto L = runningLua;
 
@@ -608,7 +647,7 @@ void runLua(String code) {
     err = luaL_dostring(L, code.c_str());
     if (err) {
         sendError(lua_tostring(L, -1));
-        stopLua();
+        __stopLua();
         return;
     }
 
@@ -619,7 +658,7 @@ void runLua(String code) {
         err = lua_pcall(L, 0, 0, 0);
         if (err) {
             sendError(lua_tostring(L, -1));
-            stopLua();
+            __stopLua();
             return;
         }
     } else {
@@ -627,77 +666,83 @@ void runLua(String code) {
     }
 }
 
-void initLua() {
-    httpInit();
-    luaWebSocket.begin();
-    luaWebSocket.onEvent(webSocketEvent);
-}
-
-void loopLua() {
-    luaWebSocket.loop();
-    if (runningLua) {
-        auto L = runningLua;
-        if (lua_getglobal(L, "loop") == LUA_TFUNCTION) {
-            int err = lua_pcall(L, 0, 0, 0);
-            if (err) {
-                String errmsg = lua_tostring(L, -1);
-                sendError(errmsg);
-                stopLua();
-                return;
+static void luaTask(void*) {
+    LuaWork w;
+    while (true) {
+        while (xQueueReceive(luaQueue, &w, 0) == pdPASS) {
+            switch (w.op) {
+                case START_LUA:
+                    {
+                        auto code = (String*)w.req;
+                        __runLua(*code);
+                        break;
+                    }
+                case STOP_LUA:
+                    {
+                        __stopLua();
+                        break;
+                    }
+                case CHECK_LUA:
+                    {
+                        auto ret = (bool*)w.req;
+                        *ret = __checkLua();
+                        break;
+                    }
             }
-        } else {
-            lua_pop(L, 1);
+            xTaskNotifyGiveIndexed(w.from, TASK_NOTIFY_LUA);
+        }
+        if (runningLua) {
+            auto L = runningLua;
+            if (lua_getglobal(L, "loop") == LUA_TFUNCTION) {
+                int err = lua_pcall(L, 0, 0, 0);
+                if (err) {
+                    String errmsg = lua_tostring(L, -1);
+                    sendError(errmsg);
+                    __stopLua();
+                    return;
+                }
+            } else {
+                lua_pop(L, 1);
+            }
         }
     }
 }
 
-bool luaIsRunning() {
-    return runningLua != nullptr;
-}
-
-static void printTabs(int tab) {
-    for (int i = 0; i < tab; i++)
-        Serial.print("\t");
-}
-
-static void printValue(int tab, const JsonVariant &value) {
-    if (value.isNull()) {
-        Serial.print("null");
-    } else if (value.is<int>()) { // must be before float
-        Serial.print(value.as<int>());
-    } else if (value.is<float>()) { // must be after int
-        Serial.print(value.as<float>());
-    } else if (value.is<const char*>()) {
-        Serial.printf("\"%s\"", value.as<const char*>());
-    } else if (value.is<bool>()) {
-        Serial.print(value.as<bool>());
-    } else if (value.is<JsonArray>()) {
-        Serial.print("[\n");
-        printArray(tab + 1, value.as<JsonArray>());
-        printTabs(tab);
-        Serial.print("]");
-    } else if (value.is<JsonObject>()) {
-        Serial.print("{\n");
-        printObject(tab + 1, value.as<JsonObject>());
-        printTabs(tab);
-        Serial.print("}");
+void initLua() {
+    initHttp();
+    luaQueue = xQueueCreate(16, sizeof(LuaWork));
+    if (!luaQueue) {
+        // TODO: should panic
+        Serial.print("Failed to create luaQueue\n");
     }
-    Serial.print("\n");
+    xTaskCreate(luaTask, "luaTask", 8192, nullptr, 1, &taskHandle);
 }
 
-static void printArray(int tab, const JsonArray &arr) {
-    for (JsonVariant value : arr) {
-        printTabs(tab);
-        printValue(tab, value);
+static void callLuaTask(LuaOp op, void *req) {
+    TaskStatus_t t;
+    vTaskGetInfo(nullptr, &t, pdFALSE, eInvalid);
+    LuaWork w{
+        .from = t.xHandle,
+        .op = op,
+        .req = req,
+    };
+    if (xQueueSend(luaQueue, &w, portMAX_DELAY) != pdPASS) {
+        // TODO: panic
+        Serial.print("luaQueue task send failed\n");
     }
+    ulTaskNotifyTakeIndexed(TASK_NOTIFY_LUA, pdTRUE, portMAX_DELAY);
 }
 
-static void printObject(int tab, const JsonObject &obj) {
-    for (JsonPair kv : obj) {
-        const auto key = kv.key();
-        const auto value = kv.value();
-        printTabs(tab);
-        Serial.printf("%s: ", key);
-        printValue(tab, value);
-    }
+void runLua(String code) {
+    callLuaTask(START_LUA, (void*)&code);
+}
+
+void stopLua() {
+    callLuaTask(STOP_LUA, nullptr);
+}
+
+bool checkLua() {
+    bool ret;
+    callLuaTask(CHECK_LUA, (void*)&ret);
+    return ret;
 }

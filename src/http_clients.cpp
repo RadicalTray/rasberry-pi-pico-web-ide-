@@ -22,7 +22,7 @@ struct Response {
     String text;
     int code = ERR_UNINITIALIZED;
     bool done = false;
-    bool used = false; // set by httpPost(), unset by httpWait()
+    bool used = false; // set by postHttp(), unset by waitHttp()
 
     void reset() {
         text = "";
@@ -32,14 +32,14 @@ struct Response {
     }
 };
 
-static TaskHandle_t taskHandle = NULL;
+static TaskHandle_t taskHandle = nullptr;
 static QueueHandle_t requestQueue = nullptr;
 static Response responses[MAX_INFLIGHT];
 
 static void httpTask(void *params) {
     Request *req;
     while (true) {
-        if (xQueueReceive(requestQueue, &req, portMAX_DELAY) == pdTRUE) {
+        if (xQueueReceive(requestQueue, &req, portMAX_DELAY) == pdPASS) {
             HTTPClient http;
             String text;
             int httpCode;
@@ -64,15 +64,19 @@ static void httpTask(void *params) {
                 responses[req->handle].code = httpCode;
                 responses[req->handle].text = text;
                 responses[req->handle].done = true;
-            } // used = false, means httpClear() was called
+            } // used = false, means clearHttp() was called
             xSemaphoreGive(responses[req->handle].mutex);
             delete req;
         }
     }
 }
 
-void httpInit() {
+void initHttp() {
     requestQueue = xQueueCreate(MAX_INFLIGHT, sizeof(Request*));
+    if (!requestQueue) {
+        // TODO: should panic
+        Serial.print("Failed to create requestQueue\n");
+    }
 
     for (int i = 0; i < MAX_INFLIGHT; i++) {
         responses[i].mutex = xSemaphoreCreateMutex();
@@ -82,7 +86,7 @@ void httpInit() {
     xTaskCreate(httpTask, "httpTask", 4096, nullptr, 1, &taskHandle);
 }
 
-void httpClear() {
+void clearHttp() {
     xQueueReset(requestQueue);
     for (int i = 0; i < MAX_INFLIGHT; i++) {
         xSemaphoreTake(responses[i].mutex, portMAX_DELAY);
@@ -91,7 +95,7 @@ void httpClear() {
     }
 }
 
-int httpPost(const String &url, const String &contentType, const String &body) {
+int postHttp(const String &url, const String &contentType, const String &body) {
     if (!requestQueue)
         return ERR_UNINITIALIZED;
 
@@ -117,7 +121,7 @@ int httpPost(const String &url, const String &contentType, const String &body) {
         .handle = handle,
     };
 
-    if (xQueueSend(requestQueue, &req, 0) != pdTRUE) {
+    if (xQueueSend(requestQueue, &req, 0) != pdPASS) {
         delete req;
         return ERR_QUEUE_FULL;
     }
@@ -125,14 +129,14 @@ int httpPost(const String &url, const String &contentType, const String &body) {
     return handle;
 }
 
-int httpWait(int handle, int *code, String &text) {
+int waitHttp(int handle, int *code, String &text) {
     if (!requestQueue) return ERR_UNINITIALIZED;
     if (handle < 0 || handle >= MAX_INFLIGHT) return ERR_INVALID;
 
     while (true) {
         xSemaphoreTake(responses[handle].mutex, portMAX_DELAY);
         if (!responses[handle].used) {
-            // used = false, means httpClear() was called
+            // used = false, means clearHttp() was called
             xSemaphoreGive(responses[handle].mutex);
             return ERR_INVALID;
         } else if (responses[handle].done) {
