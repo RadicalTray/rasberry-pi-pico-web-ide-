@@ -887,7 +887,7 @@ end</textarea>
       window.onload = () => {
         try {
           listFiles();
-          loadFile();
+          loadFile("/main.lua");
           connectLuaWS();
           connectStatusWS();
         } catch (err) {
