@@ -1038,7 +1038,6 @@ end</textarea>
       }
       function stopCode() {
         fetch("/stop", { method: "POST" }).catch(() => {});
-        term.innerText = "";
       }
       function newFile() {
         document.getElementById("newFileModal").classList.add("show");
