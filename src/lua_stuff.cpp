@@ -4,7 +4,7 @@
 #include <WebSocketsServer.h>
 #include <WiFiClient.h>
 #include <HTTPClient.h>
-#include <SensirionCore.h>
+#include <SensirionI2cSen66.h>
 
 #include <lua.hpp>
 
@@ -12,14 +12,13 @@
 #include "server.hpp"
 #include "http_clients.hpp"
 
-// 7-bit, Arduino supports :thumbsup:
-#define SEN66_ADDR               0x6B
+// static void printSenErr(uint16_t err, const char *name) {
+//     char buf[256];
+//     errorToString(err, buf, 256);
+//     Serial.printf("%s err: %s\n", name, buf);
+// }
 
-#define SEN66_COMMAND_START      0x0021
-#define SEN66_COMMAND_STOP       0x0104
-#define SEN66_COMMAND_DATA_READY 0x0202
-#define SEN66_COMMAND_DATA_READ  0x0300
-
+#define NO_ERROR 0
 #define TASK_NOTIFY_LUA 0
 
 static void printTabs(int tab);
@@ -54,10 +53,7 @@ static QueueHandle_t luaQueue = nullptr;
 static lua_State *runningLua = nullptr;
 
 static TwoWire *sen66Wire = nullptr;
-static uint8_t txBuffer[256];
-static uint8_t rxBuffer[256];
-static SensirionI2CTxFrame txFrame(txBuffer, 256);
-static SensirionI2CRxFrame rxFrame(rxBuffer, 256);
+static SensirionI2cSen66 sensor;
 
 static void printTabs(int tab) {
     for (int i = 0; i < tab; i++)
@@ -465,11 +461,49 @@ static int lua_sen66_beginI2C(lua_State *L) {
         lua_error(L); // noreturn
     }
 
-    uint16_t err = 0;
-    err |= txFrame.addCommand(SEN66_COMMAND_START);
-    err |= SensirionI2CCommunication::sendFrame(SEN66_ADDR, txFrame, *sen66Wire);
-    delay(50);
-    err |= SensirionI2CCommunication::receiveFrame(SEN66_ADDR, 0, rxFrame, *sen66Wire);
+    sensor.begin(*sen66Wire, SEN66_I2C_ADDR_6B);
+
+    if (sensor.stopMeasurement() != NO_ERROR) {
+        lua_pushstring(L, "Failed to stop measurement");
+        lua_error(L);
+    }
+
+    delay(50); // why?
+
+    uint8_t major, minor;
+    if (sensor.getVersion(major, minor)) {
+        lua_pushstring(L, "Failed to get Sen66 firmware version");
+        lua_error(L);
+    }
+
+    Serial.printf("Initialized Sen66 Firmware version: %d.%d\n", major, minor);
+
+    int8_t buf[32];
+    if (sensor.getProductType(buf, 32)) {
+        lua_pushstring(L, "Failed to get product type");
+        lua_error(L);
+    }
+
+    Serial.printf("Sen66 product type: %s\n", buf);
+
+    if (sensor.getSerialNumber(buf, 32)) {
+        lua_pushstring(L, "Failed to get serial number");
+        lua_error(L);
+    }
+
+    Serial.printf("Sen66 serial number: %s\n", buf);
+
+    if (sensor.getProductName(buf, 32)) {
+        lua_pushstring(L, "Failed to get product name");
+        lua_error(L);
+    }
+
+    Serial.printf("Sen66 product name: %s\n", buf);
+
+    if (sensor.startContinuousMeasurement() != NO_ERROR) {
+        lua_pushstring(L, "Failed to start measurement");
+        lua_error(L);
+    }
 
     return 0;
 }
@@ -480,61 +514,51 @@ static int lua_sen66_read(lua_State *L) {
         lua_error(L); // noreturn
     }
 
-    uint8_t crc = 0;
-    uint16_t err = 0;
-
-    uint16_t ready = 0;
-    while (ready == 0) {
-        err |= txFrame.addCommand(SEN66_COMMAND_DATA_READY);
-        err |= SensirionI2CCommunication::sendFrame(SEN66_ADDR, txFrame, *sen66Wire);
-        delay(20);
-        err |= SensirionI2CCommunication::receiveFrame(SEN66_ADDR, 3, rxFrame, *sen66Wire);
-        err |= rxFrame.getUInt16(ready);
-        err |= rxFrame.getUInt8(crc); // FIXME: do i need to read crc?
+    uint8_t padding = 0;
+    bool ready = false;
+    while (!ready) {
+        if (sensor.getDataReady(padding, ready) != NO_ERROR) {
+            lua_pushstring(L, "Sen66: Failed to fetch data readiness");
+            lua_error(L);
+        }
     }
 
-    txFrame.addCommand(SEN66_COMMAND_DATA_READ);
-    err |= SensirionI2CCommunication::sendFrame(SEN66_ADDR, txFrame, *sen66Wire);
-    delay(20);
-    err |= SensirionI2CCommunication::receiveFrame(SEN66_ADDR, 27, rxFrame, *sen66Wire);
+    uint16_t pm1_0 = 0;
+    uint16_t pm2_5 = 0;
+    uint16_t pm4_0 = 0;
+    uint16_t pm10_0 = 0;
+    int16_t humidity = 0;
+    int16_t temperature = 0;
+    int16_t voc = 0;
+    int16_t nox = 0;
+    uint16_t co2 = 0;
 
-    uint16_t pm1_0;
-    err |= rxFrame.getUInt16(pm1_0);
-    err |= rxFrame.getUInt8(crc);
+    if (sensor.readMeasuredValuesAsIntegers(
+        pm1_0,
+        pm2_5,
+        pm4_0,
+        pm10_0,
+        humidity,
+        temperature,
+        voc,
+        nox,
+        co2
+    ) != NO_ERROR) {
+        lua_pushstring(L, "Sen66: Failed to read values");
+        lua_error(L);
+    }
 
-    uint16_t pm2_5;
-    err |= rxFrame.getUInt16(pm2_5);
-    err |= rxFrame.getUInt8(crc);
+    Serial.printf("pm1_0: %d\n", pm1_0);
+    Serial.printf("pm2_5: %d\n", pm2_5);
+    Serial.printf("pm4_0: %d\n", pm4_0);
+    Serial.printf("pm10_0: %d\n", pm10_0);
+    Serial.printf("humidity: %d\n", humidity);
+    Serial.printf("temperature: %d\n", temperature);
+    Serial.printf("voc: %d\n", voc);
+    Serial.printf("nox: %d\n", nox);
+    Serial.printf("co2: %d\n", co2);
 
-    uint16_t pm4_0;
-    err |= rxFrame.getUInt16(pm4_0);
-    err |= rxFrame.getUInt8(crc);
-
-    uint16_t pm10_0;
-    err |= rxFrame.getUInt16(pm10_0);
-    err |= rxFrame.getUInt8(crc);
-
-    int16_t humidity;
-    err |= rxFrame.getInt16(humidity);
-    err |= rxFrame.getUInt8(crc);
-
-    int16_t temperature;
-    err |= rxFrame.getInt16(temperature);
-    err |= rxFrame.getUInt8(crc);
-
-    int16_t voc;
-    err |= rxFrame.getInt16(voc);
-    err |= rxFrame.getUInt8(crc);
-
-    int16_t nox;
-    err |= rxFrame.getInt16(nox);
-    err |= rxFrame.getUInt8(crc);
-
-    uint16_t co2;
-    err |= rxFrame.getUInt16(co2);
-    err |= rxFrame.getUInt8(crc);
-
-    int key = 1;
+    // FIXME: it gives 0, printing issues perhaps?
     lua_newtable(L);
     lua_pushinteger(L, pm1_0); lua_setfield(L, -2, "PM1.0");
     lua_pushinteger(L, pm2_5); lua_setfield(L, -2, "PM2.5");
@@ -611,11 +635,9 @@ static void __stopLua() {
         runningLua = nullptr;
 
         if (sen66Wire) {
-            uint16_t err = 0;
-            err |= txFrame.addCommand(SEN66_COMMAND_STOP);
-            err |= SensirionI2CCommunication::sendFrame(SEN66_ADDR, txFrame, *sen66Wire);
-            delay(1400);
-            err |= SensirionI2CCommunication::receiveFrame(SEN66_ADDR, 0, rxFrame, *sen66Wire);
+            if (sensor.stopMeasurement() != NO_ERROR) {
+                Serial.printf("Sen66: couldn't stop measurement while stopping lua\n");
+            }
             (*sen66Wire).end();
             sen66Wire = nullptr;
         }

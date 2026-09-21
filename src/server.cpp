@@ -188,7 +188,8 @@ static void pinWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, siz
 }
 
 void initServer() {
-    luaWebSocketQueue = xQueueCreate(16, sizeof(String*));
+    // FIXME: use a buffer not String*
+    luaWebSocketQueue = xQueueCreate(64, sizeof(String*));
     if (!luaWebSocketQueue) {
         // TODO: should panic
         Serial.print("Failed to create luaWebSocketQueue\n");
