@@ -10,6 +10,7 @@
 #include "http_clients.hpp"
 
 #include "lua_lib/sen66.hpp"
+#include "lua_lib/mcp.hpp"
 
 // static void printSenErr(uint16_t err, const char *name) {
 //     char buf[256];
@@ -440,6 +441,7 @@ static void initLuaLib(lua_State *L) {
 
     lua_register(L, "getPinMode", lua_getPinMode);
 
+    initLuaLibMCP(L);
     initLuaLibSen66(L);
 
     lua_pushinteger(L, HIGH); lua_setglobal(L, "HIGH");
@@ -470,6 +472,7 @@ static void __stopLua() {
         lua_close(runningLua);
         clearHttp();
         closeLuaLibSen66();
+        closeLuaLibMCP();
         for (int i = 20; i <= 29; i++) {
             digitalWrite(i, LOW);
             pinMode(i, INPUT);
